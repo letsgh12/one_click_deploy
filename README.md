@@ -106,6 +106,8 @@ echo $AIRFLOW_ADMIN_PASSWORD
 | `PROJECT_ID` | GCP Project ID | `my-gcp-project` |
 | `REGION` | Region GCP | `europe-west1` |
 | `ZONE` | Strefa GCP | `europe-west1-b` |
+| `TF_STATE_BUCKET` | Bucket GCS na state Terraform | `my-gcp-project-tfstate` |
+| `TF_STATE_PREFIX` | Prefix state w buckecie | `one-click-deploy` |
 | `AIRFLOW_ADMIN_PASSWORD` | Hasło admina Airflow | Silne hasło min. 12 znaków |
 | `AIRFLOW_ANALYST_PASSWORD` | Hasło dla analityków | Silne hasło min. 12 znaków |
 | `JUPYTERHUB_ADMIN_PASSWORD` | Hasło admina JupyterHub | Silne hasło min. 12 znaków |
@@ -195,7 +197,7 @@ gsutil -m cp scripts/*.py gs://{project}-airflow-spark-dags/dags/admin/
 │   ├── network.tf              # VPC, subnets, firewall
 │   ├── gcs.tf                  # Cloud Storage buckets
 │   ├── outputs.tf              # IPs, URLs, SSH commands
-│   └── terraform.tfstate       # State (nie commitować!)
+│   └── .tflint.hcl             # Konfiguracja TFLint (state jest w GCS)
 │
 ├── scripts/
 │   ├── deploy.sh               # Główny skrypt deploy (invoke terraform)
@@ -237,26 +239,66 @@ gsutil -m cp scripts/*.py gs://{project}-airflow-spark-dags/dags/admin/
 
 ## ⚙️ Zarządzanie infrastrukturą
 
-### Terraform Workflow
+### Wdrażanie przez GitHub Actions
+
+Zmiany infrastruktury przechodzą wyłącznie przez workflow **Deploy** (`.github/workflows/deploy.yml`), uruchamiany ręcznie: *Actions → Deploy → Run workflow*.
+
+| Pole | Domyślnie | Działanie |
+|------|-----------|-----------|
+| `run_apply` | wyłączone | Wyłączone = sam `terraform plan`. Włączone = `apply` tego samego planu po zatwierdzeniu w środowisku `production` (tylko z `main`). |
+| `run_smoke_test` | wyłączone | Sprawdza bucket DAG-ów oraz czy Airflow, JupyterHub, Grafana i Prometheus odpowiadają na NodePortach (tylko z `main`). |
+
+Przed zatwierdzeniem przejrzyj plan w logach joba **Plan**. Artefakt z planem wygasa po 1 dniu; później uruchom workflow od nowa. Kolejne wdrożenia czekają, dopóki to nie zostanie zatwierdzone lub odrzucone.
+
+**Środowisko `production`** (*Settings → Environments*) utwórz przed pierwszym `run_apply`: dodaj *Required reviewers* i ogranicz *Deployment branches* do `main`. Bez tego GitHub utworzy je sam, bez zatwierdzania.
+
+**Konfiguracja** (*Settings → Secrets and variables → Actions*):
+
+| Typ | Nazwa | Opis |
+|-----|-------|------|
+| Variable | `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/<nr>/locations/global/workloadIdentityPools/<pool>/providers/<provider>` |
+| Variable | `GCP_SERVICE_ACCOUNT` | E-mail konta serwisowego do wdrożeń (inne niż konto maszyn) |
+| Variable | `GCP_PROJECT_ID` | GCP Project ID |
+| Variable | `GCP_REGION`, `GCP_ZONE` | Opcjonalne; domyślnie `europe-west1` / `europe-west1-b`. Muszą zgadzać się z istniejącym klastrem, inaczej plan będzie chciał go odtworzyć. |
+| Variable | `TF_STATE_BUCKET`, `TF_STATE_PREFIX` | Bucket i prefix state Terraform |
+| Variable | `SSH_PUBLIC_KEY` | Treść **publicznego** klucza SSH |
+| Secret | `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_ANALYST_PASSWORD`, `JUPYTERHUB_ADMIN_PASSWORD`, `JUPYTERHUB_ANALYST_PASSWORD`, `GRAFANA_ADMIN_PASSWORD` | Hasła |
+| Secret | `TF_PLAN_PASSPHRASE` | Losowe hasło szyfrujące artefakt z planem (plan zawiera hasła, a artefakty publicznego repo są dostępne dla innych) |
+
+Po stronie GCP administrator jednorazowo przygotowuje:
+
+- **Workload Identity Federation** dla GitHuba, z warunkiem na `assertion.repository` ograniczającym dostęp do tego repozytorium (nie na `sub`, bo job `apply` ma inny `sub` przez środowisko `production`), i prawo `roles/iam.workloadIdentityUser` do konta wdrożeniowego.
+- **Konto wdrożeniowe** z rolami `compute.admin`, `storage.admin`, `iam.serviceAccountAdmin`, `iam.serviceAccountUser` i `serviceusage.serviceUsageAdmin`.
+- **Bucket na state**: prywatny (state zawiera hasła), z włączonym wersjonowaniem, utworzony poza tą konfiguracją Terraform.
+
+### Migracja lokalnego state (jednorazowo, administrator)
+
+Jeśli klaster był wdrażany lokalnie, zmigruj state **przed pierwszym uruchomieniem CI**. Bez tego CI zacznie od pustego state i spróbuje utworzyć wszystko od nowa.
 
 ```bash
 cd terraform
+cp terraform.tfstate ~/terraform.tfstate.backup     # zawiera hasła, trzymaj poza repo
 
-# Inicjalizacja
-terraform init
+terraform init -migrate-state \
+  -backend-config="bucket=$TF_STATE_BUCKET" \
+  -backend-config="prefix=$TF_STATE_PREFIX"
 
-# Plan zmian
-terraform plan -var="project_id=$PROJECT_ID"
-
-# Apply (automatycznie w deploy.sh)
-terraform apply -var="project_id=$PROJECT_ID" -auto-approve
-
-# Wyświetl outputy
-terraform output
-
-# Zniszcz wszystko
-terraform destroy -var="project_id=$PROJECT_ID"
+terraform state list                                # powinno wypisać istniejące zasoby
 ```
+
+Użyj Terraform w wersji nie nowszej niż w `deploy.yml`. Potem uruchom w CI sam plan i sprawdź, że nie chce tworzyć ani usuwać maszyn. Zmiana metadanych `ssh-keys` w miejscu jest dopuszczalna.
+
+### Lokalny podgląd
+
+```bash
+cd terraform
+terraform init -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="prefix=$TF_STATE_PREFIX"
+export TF_VAR_project_id="$PROJECT_ID"              # hasła analogicznie: TF_VAR_airflow_admin_password itd.
+terraform plan
+terraform output
+```
+
+Lokalnie klucz SSH jest czytany z `ssh_pub_key_path`, dopóki `ssh_public_key` jest puste.
 
 ### Zmienne Terraform
 
@@ -271,7 +313,8 @@ Domyślne wartości w `terraform/variables.tf`:
 | `master_machine_type` | `e2-standard-2` | 2 vCPU, 8 GB RAM |
 | `worker_machine_type` | `e2-standard-4` | 4 vCPU, 16 GB RAM × 2 nodes |
 | `allowed_cidr` | `0.0.0.0/0` | CIDR dla dostępu SSH |
-| `ssh_pub_key_path` | `~/.ssh/id_ed25519.pub` | Publiczny klucz SSH |
+| `ssh_public_key` | `""` | Treść publicznego klucza SSH (CI); ma pierwszeństwo przed ścieżką |
+| `ssh_pub_key_path` | `~/.ssh/id_ed25519.pub` | Ścieżka do publicznego klucza SSH (praca lokalna) |
 
 ---
 

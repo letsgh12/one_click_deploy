@@ -49,8 +49,19 @@ variable "allowed_cidr" {
   default     = "0.0.0.0/0"
 }
 
+variable "ssh_public_key" {
+  description = "Treść publicznego klucza SSH (używana w CI). Pusta = odczyt z ssh_pub_key_path."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = trimspace(var.ssh_public_key) == "" || can(regex("^(ssh|ecdsa|sk)-[^\\n]+$", trimspace(var.ssh_public_key)))
+    error_message = "ssh_public_key musi być jednym publicznym kluczem w formacie OpenSSH, np. \"ssh-ed25519 AAAA... user@host\"."
+  }
+}
+
 variable "ssh_pub_key_path" {
-  description = "Ścieżka do publicznego klucza SSH"
+  description = "Ścieżka do publicznego klucza SSH — fallback dla pracy lokalnej, gdy ssh_public_key jest puste"
   type        = string
   default     = "~/.ssh/id_ed25519.pub"
 }

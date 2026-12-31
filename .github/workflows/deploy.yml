@@ -1,0 +1,279 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_apply:
+        description: "Zastosuj plan po zatwierdzeniu w production (tylko main). Wyłączone = sam plan."
+        type: boolean
+        default: false
+      run_smoke_test:
+        description: "Sprawdź bucket DAG-ów i czy usługi odpowiadają (tylko main)."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Jedno wdrożenie naraz; trwającego apply nie wolno przerywać.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  TERRAFORM_VERSION: "1.17.3" # ta sama wersja co w lint.yml
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  lint:
+    name: Lint
+    uses: ./.github/workflows/lint.yml
+
+  plan:
+    name: Plan
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # Workload Identity Federation
+    steps:
+      - name: Sprawdź konfigurację
+        env:
+          RUN_ON_MAIN: ${{ inputs.run_apply || inputs.run_smoke_test }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_PREFIX: ${{ vars.TF_STATE_PREFIX }}
+          SSH_PUBLIC_KEY: ${{ vars.SSH_PUBLIC_KEY }}
+          AIRFLOW_ADMIN_PASSWORD: ${{ secrets.AIRFLOW_ADMIN_PASSWORD }}
+          AIRFLOW_ANALYST_PASSWORD: ${{ secrets.AIRFLOW_ANALYST_PASSWORD }}
+          JUPYTERHUB_ADMIN_PASSWORD: ${{ secrets.JUPYTERHUB_ADMIN_PASSWORD }}
+          JUPYTERHUB_ANALYST_PASSWORD: ${{ secrets.JUPYTERHUB_ANALYST_PASSWORD }}
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          status=0
+          for name in GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT GCP_PROJECT_ID \
+            TF_STATE_BUCKET TF_STATE_PREFIX SSH_PUBLIC_KEY \
+            AIRFLOW_ADMIN_PASSWORD AIRFLOW_ANALYST_PASSWORD \
+            JUPYTERHUB_ADMIN_PASSWORD JUPYTERHUB_ANALYST_PASSWORD GRAFANA_ADMIN_PASSWORD \
+            TF_PLAN_PASSPHRASE; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Brak zmiennej lub sekretu: $name"
+              status=1
+            fi
+          done
+          if [[ "$RUN_ON_MAIN" == "true" && "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::warning::Branch $GITHUB_REF_NAME: apply i smoke-test działają tylko z main, więc zostaną pominięte."
+          fi
+          exit "$status"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_PREFIX: ${{ vars.TF_STATE_PREFIX }}
+        run: |
+          terraform -chdir=terraform init -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="prefix=$TF_STATE_PREFIX"
+
+      - name: terraform validate
+        run: terraform -chdir=terraform validate
+
+      - name: Sprawdź state
+        run: |
+          resources="$(terraform -chdir=terraform state list)"
+          if [[ -z "$resources" ]]; then
+            echo "::warning::State jest pusty: plan utworzy wszystko od zera. Jeśli klaster już istnieje, przerwij i zmigruj lokalny state (README)."
+          fi
+
+      - name: terraform plan
+        env:
+          TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+          TF_VAR_region: ${{ vars.GCP_REGION || 'europe-west1' }}
+          TF_VAR_zone: ${{ vars.GCP_ZONE || 'europe-west1-b' }}
+          TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
+          TF_VAR_airflow_admin_password: ${{ secrets.AIRFLOW_ADMIN_PASSWORD }}
+          TF_VAR_airflow_analyst_password: ${{ secrets.AIRFLOW_ANALYST_PASSWORD }}
+          TF_VAR_jupyterhub_admin_password: ${{ secrets.JUPYTERHUB_ADMIN_PASSWORD }}
+          TF_VAR_jupyterhub_analyst_password: ${{ secrets.JUPYTERHUB_ANALYST_PASSWORD }}
+          TF_VAR_grafana_admin_password: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: terraform -chdir=terraform plan -out="$RUNNER_TEMP/tfplan"
+
+      # Plan zawiera hasła jawnym tekstem, a artefakty publicznego repo może pobrać
+      # każdy zalogowany użytkownik GitHuba. Dlatego wysyłamy tylko wersję zaszyfrowaną.
+      - name: Zaszyfruj plan
+        env:
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
+            --symmetric --cipher-algo AES256 \
+            --output "$RUNNER_TEMP/tfplan.gpg" "$RUNNER_TEMP/tfplan" 3<<<"$TF_PLAN_PASSPHRASE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan
+          path: ${{ runner.temp }}/tfplan.gpg
+          if-no-files-found: error
+          retention-days: 1
+
+  apply:
+    name: Apply
+    needs: plan
+    if: ${{ github.ref == 'refs/heads/main' && inputs.run_apply }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: production # zatwierdzanie: Settings → Environments → Required reviewers
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_PREFIX: ${{ vars.TF_STATE_PREFIX }}
+        run: |
+          terraform -chdir=terraform init -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="prefix=$TF_STATE_PREFIX"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan
+          path: ${{ runner.temp }}
+
+      - name: Odszyfruj plan
+        env:
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
+            --output "$RUNNER_TEMP/tfplan" \
+            --decrypt "$RUNNER_TEMP/tfplan.gpg" 3<<<"$TF_PLAN_PASSPHRASE"
+
+      # Terraform kończy apply listą wszystkich outputów; sed ją ucina.
+      - name: terraform apply
+        shell: bash # włącza pipefail, więc błąd apply nie zginie w potoku
+        run: terraform -chdir=terraform apply -no-color "$RUNNER_TEMP/tfplan" | sed '/^Outputs:$/,$d'
+
+      - name: Pokaż outputy
+        run: |
+          for name in master_external_ip dag_bucket; do
+            value="$(terraform -chdir=terraform output -raw "$name")"
+            echo "$name = $value"
+          done
+
+  smoke-test:
+    name: Smoke test
+    needs: [plan, apply]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.run_smoke_test
+      && needs.plan.result == 'success'
+      && (needs.apply.result == 'success' || needs.apply.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_PREFIX: ${{ vars.TF_STATE_PREFIX }}
+        run: |
+          terraform -chdir=terraform init -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="prefix=$TF_STATE_PREFIX"
+
+      - name: Odczytaj outputy
+        id: tf
+        run: |
+          for name in master_external_ip dag_bucket; do
+            if ! value="$(terraform -chdir=terraform output -raw "$name")"; then
+              echo "::error::Brak outputu $name w state — klaster nie jest wdrożony?"
+              exit 1
+            fi
+            echo "$name=$value" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Sprawdź bucket DAG-ów
+        env:
+          DAG_BUCKET: ${{ steps.tf.outputs.dag_bucket }}
+        run: gcloud storage buckets describe "gs://$DAG_BUCKET" --format="value(name)"
+
+      - name: Sprawdź usługi
+        env:
+          MASTER_IP: ${{ steps.tf.outputs.master_external_ip }}
+          # Po apply master może się jeszcze instalować (~10-12 min).
+          WAIT_SECONDS: ${{ inputs.run_apply && '1800' || '120' }}
+        run: |
+          deadline=$((SECONDS + WAIT_SECONDS))
+          status=0
+
+          check() {
+            local name="$1" url="$2" filter="${3:-}" body
+            while true; do
+              if body="$(curl -fsS --max-time 10 "$url" 2>&1)"; then
+                if [[ -z "$filter" ]] || jq -e "$filter" <<<"$body" >/dev/null 2>&1; then
+                  echo "OK: $name"
+                  return 0
+                fi
+              fi
+              if ((SECONDS >= deadline)); then
+                echo "::error::$name nie działa ($url): ${body:0:300}"
+                return 1
+              fi
+              sleep 15
+            done
+          }
+
+          check "Airflow" "http://$MASTER_IP:30080/health" \
+            '.metadatabase.status == "healthy" and .scheduler.status == "healthy"' || status=1
+          check "JupyterHub" "http://$MASTER_IP:30088/hub/health" || status=1
+          check "Grafana" "http://$MASTER_IP:30300/api/health" '.database == "ok"' || status=1
+          check "Prometheus" "http://$MASTER_IP:30090/-/healthy" || status=1
+          exit "$status"
