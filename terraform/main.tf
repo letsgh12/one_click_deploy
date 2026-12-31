@@ -1,5 +1,9 @@
 terraform {
   required_version = ">= 1.5"
+
+  # Bucket i prefix podawane przy init: -backend-config="bucket=..." -backend-config="prefix=..."
+  backend "gcs" {}
+
   required_providers {
     google = {
       source  = "hashicorp/google"
