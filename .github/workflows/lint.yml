@@ -1,0 +1,86 @@
+name: Lint
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+# Statyczne sprawdzenia: bez sekretów, bez dostępu do GCP i do stanu Terraform.
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: "1.17.3"
+  TFLINT_VERSION: "v0.66.0"
+  RUFF_VERSION: "0.17.8"
+
+jobs:
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform -chdir=terraform fmt -check -diff -recursive
+
+      - name: terraform validate
+        if: ${{ !cancelled() }}
+        run: |
+          terraform -chdir=terraform init -backend=false -lockfile=readonly
+          terraform -chdir=terraform validate
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        if: ${{ !cancelled() }}
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        if: ${{ !cancelled() }}
+        env:
+          # Automatyczny token (tylko odczyt), nie sekret repo: omija limit API GitHuba
+          # dla anonimowych zapytań przy pobieraniu pluginu.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --chdir=terraform --init
+          tflint --chdir=terraform --format=compact
+
+  python:
+    name: Python (ruff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ruff check
+        run: pipx run "ruff==${RUFF_VERSION}" check --output-format=github
+
+  shell:
+    name: Shell (bash -n)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: bash -n
+        run: |
+          status=0
+          for f in scripts/*.sh; do
+            bash -n "$f" || { echo "::error file=$f::Błąd składni Bash"; status=1; }
+          done
+          exit "$status"

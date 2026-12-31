@@ -21,7 +21,7 @@ Never change infrastructure or the cluster from a local machine or over SSH, eve
 
 Local work is limited to editing, linting and the read-only commands below.
 
-**Current state:** the repo has no `.github/workflows/` yet, so there is no permitted way to apply changes until one is added. If asked to deploy, say so rather than falling back to the scripts. Terraform also has no remote backend; CI needs one (e.g. GCS) before it can apply, otherwise each run starts from empty state.
+**Current state:** the only workflow is `lint.yml`, which checks code and applies nothing, so there is no permitted way to apply changes until a deploy workflow is added. If asked to deploy, say so rather than falling back to the scripts. Terraform also has no remote backend; CI needs one (e.g. GCS) before it can apply, otherwise each run starts from empty state.
 
 **Enforcement:** `permissions.deny` in `.claude/settings.json` blocks these commands for Claude Code, plus reading `.env`. If a command is denied, do not look for another way to run it; tell the user.
 
@@ -43,23 +43,27 @@ Example: `fix(scripts): escape dollar sign in master-init log line`. Commits bef
 
 ## Commands
 
-There is no build or test suite, and no linter config.
+There is no build or test suite.
 
 ### Lint
 
-```bash
-terraform -chdir=terraform fmt -check -diff      # drop -check to fix
-terraform -chdir=terraform init -backend=false && terraform -chdir=terraform validate
-for f in scripts/*.sh; do bash -n "$f" || echo "FAIL $f"; done
-python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' dags/*.py notebooks/*.py stress_test.py
+`.github/workflows/lint.yml` runs these on pull requests to `main`, and other workflows can reuse it through `workflow_call`. It needs no configured secrets or GCP access.
 
-# Optional, need installing
+```bash
+terraform -chdir=terraform fmt -check -diff -recursive      # drop -check to fix
+terraform -chdir=terraform init -backend=false -lockfile=readonly && terraform -chdir=terraform validate
+tflint --chdir=terraform --init && tflint --chdir=terraform
+ruff check                                                  # --fix to fix
+for f in scripts/*.sh; do bash -n "$f" || echo "FAIL $f"; done
+
+# Not in CI
 shellcheck scripts/*.sh
-ruff check dags notebooks stress_test.py
 yamllint -d relaxed helm k8s
 ```
 
-`bash -n` and the Python check cover syntax only. YAML and Python embedded in `master-init.sh` heredocs are not checked by any of these.
+- Tool versions are pinned in the `env` block of `lint.yml`, and actions by commit SHA. The TFLint version is also in `terraform/.tflint.hcl` (`required_version`), so change both.
+- After changing the provider version, run `terraform -chdir=terraform providers lock -platform=linux_amd64 -platform=darwin_arm64 -platform=darwin_amd64`. Otherwise `validate` fails in CI on missing Linux checksums.
+- YAML and Python embedded in `master-init.sh` heredocs are not checked by any of these.
 
 ### Read-only
 
@@ -112,7 +116,6 @@ The DAGs bucket (`{project}-{course_name}-dags`) holds analyst *scripts*, not DA
 
 Found by reading the code, not by running a deploy:
 
-- `terraform fmt -check` currently fails on `terraform/vms.tf` (alignment only).
 - `master-init.sh` runs with `set -u` and logs a double-quoted literal containing `$2024`, which Bash expands as the unset `$2`. The script aborts at the "Monitoring gotowy" Grafana line, before logging `SETUP ZAKOŃCZONY`, so `deploy.sh` polls until it runs out of attempts and then reports success anyway.
 - `master-init.sh` never removes the control-plane taint kubeadm puts on the master, and sets no tolerations, although it pins the Airflow and Jupyter pods there.
 - `values-green.yaml` / `values-blue.yaml` lack the master `nodeSelector` and set the admin password to `admin`, unlike the initial install. `green-blue-switch.sh deploy green` on a live cluster would apply both differences.
