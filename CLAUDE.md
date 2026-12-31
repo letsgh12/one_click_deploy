@@ -1,0 +1,113 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+One-command provisioning of a data-analytics course environment on GCP: a kubeadm Kubernetes cluster (1 master, 2 workers) running Airflow, JupyterHub and a monitoring stack for 16 analysts (`analityk01`–`analityk16`). Comments, log messages and README are in Polish.
+
+Spark was removed from the project. `stress_test.py`, the `spark_master_ui` output, some firewall ports and the default `course_name` (`airflow-spark-course`) are leftovers.
+
+## Rules
+
+### Infrastructure changes go through GitHub Actions only
+
+Never change infrastructure or the cluster from a local machine or over SSH, even to fix something quickly. Edit the code, open a pull request, and let a GitHub Actions workflow apply it. Do not run:
+
+- `scripts/deploy.sh`, `scripts/destroy.sh`, `terraform apply` / `destroy` / `import`, or `terraform state` subcommands that write
+- `scripts/green-blue-switch.sh deploy` / `switch` / `rollback`
+- `helm install` / `upgrade` / `rollback` / `uninstall`, or `kubectl` commands that change state (`apply`, `patch`, `scale`, `delete`, `edit`, ...)
+- `gcloud` / `gsutil` commands that create, change or delete resources
+
+Local work is limited to editing, linting and the read-only commands below.
+
+**Current state:** the repo has no `.github/workflows/` yet, so there is no permitted way to apply changes until one is added. If asked to deploy, say so rather than falling back to the scripts. Terraform also has no remote backend; CI needs one (e.g. GCS) before it can apply, otherwise each run starts from empty state.
+
+### Conventional Commits
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<optional scope>): <description>`.
+
+- Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
+- Scopes match the area changed: `terraform`, `scripts`, `helm`, `k8s`, `dags`, `notebooks`
+- Breaking changes, such as ones that recreate VMs or lose data, take `!` and a `BREAKING CHANGE:` footer
+
+Example: `fix(scripts): escape dollar sign in master-init log line`. Commits before this rule do not follow it.
+
+## Commands
+
+There is no build or test suite, and no linter config.
+
+### Lint
+
+```bash
+terraform -chdir=terraform fmt -check -diff      # drop -check to fix
+terraform -chdir=terraform init -backend=false && terraform -chdir=terraform validate
+for f in scripts/*.sh; do bash -n "$f" || echo "FAIL $f"; done
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' dags/*.py notebooks/*.py stress_test.py
+
+# Optional, need installing
+shellcheck scripts/*.sh
+ruff check dags notebooks stress_test.py
+yamllint -d relaxed helm k8s
+```
+
+`bash -n` and the Python check cover syntax only. YAML and Python embedded in `master-init.sh` heredocs are not checked by any of these.
+
+### Read-only
+
+```bash
+# kubectl on the master is already configured for the ubuntu user
+ssh ubuntu@<MASTER_IP> tail -n 100 /var/log/master-init.log    # workers: /var/log/worker-init.log
+kubectl get nodes -o wide
+kubectl get pods -A -o wide
+kubectl describe pod -n airflow <pod>
+kubectl logs -n airflow -l component=scheduler --tail=100
+kubectl logs -n jupyterhub -l component=hub --tail=100
+kubectl get events -n airflow --sort-by=.lastTimestamp
+helm list -A
+./scripts/green-blue-switch.sh status
+
+gcloud compute instances list --project <gcp-project-id>
+gsutil ls gs://<gcp-project-id>-airflow-spark-course-dags/dags/
+terraform -chdir=terraform output                # only where the state file exists
+```
+
+Some reads expose secrets: `gcloud compute instances describe` (passwords in instance metadata), `helm get values`, `kubectl get secret -o yaml`, the Terraform state file, and `join-command.sh` / `admin.conf` in the bootstrap bucket. Avoid printing them.
+
+### Scripts for CI use
+
+`deploy.sh <gcp-project-id>` needs `.env` in the repo root, runs `terraform apply -auto-approve`, polls the master over SSH, and prints all passwords at the end, so its output must not reach CI logs as is. `destroy.sh <gcp-project-id>` waits for `kasuj` on stdin. `green-blue-switch.sh deploy` needs cluster access and the `apache-airflow` helm repo added.
+
+`.env` must define `REGION`, `ZONE`, `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_ANALYST_PASSWORD`, `JUPYTERHUB_ADMIN_PASSWORD`, `JUPYTERHUB_ANALYST_PASSWORD` and `GRAFANA_ADMIN_PASSWORD`. The README refers to a `.env.example`, which is not in the repo. The five password variables have no Terraform defaults, so a bare `terraform plan/apply/destroy` (including `destroy.sh`) prompts for them.
+
+## Architecture
+
+**Provisioning flow.** `deploy.sh` passes `.env` values to Terraform as `-var`s → `terraform/vms.tf` puts them in instance metadata (`tf_*` keys) and sets `scripts/master-init.sh` / `worker-join.sh` as startup scripts → the scripts read them back from the metadata server. A new setting therefore has to be added in `.env`, `deploy.sh`, `variables.tf`, `vms.tf` and `master-init.sh`.
+
+The master writes its kubeadm join command to the bootstrap GCS bucket, and workers poll for it (max 10 min). `deploy.sh` detects completion by grepping the master log for `SETUP ZAKOŃCZONY`, so keep that string in sync.
+
+**`master-init.sh` is the source of truth for the initial cluster.** It installs everything from inline heredocs and `--set` flags; it does not read `helm/` or `k8s/`, which never reach the VM. Those directories are parallel copies that have already drifted (extra alerts and dashboards, for example). Only `helm/airflow/values-{green,blue}.yaml` are used by code, in `green-blue-switch.sh deploy`. To change what a fresh deploy produces, edit `master-init.sh`, and mirror the change in `helm/` / `k8s/`.
+
+The startup script is not idempotent (`kubeadm init`, `kubectl create namespace`, `helm install`), and GCE runs startup scripts on every boot. Editing it and re-applying Terraform does not reconfigure a running cluster.
+
+**DAG storage.** DAGs live in a hostPath, `/opt/airflow/dags`, on the master only. `master-init.sh` pins the Airflow components, KubernetesExecutor workers and JupyterHub user pods to the master with `nodeSelector` so they can mount it. JupyterHub mounts the same directory, with `~/dags` symlinked to the user's subfolder. There is no git-sync or GCS sync: files in the repo's `dags/` are not deployed automatically.
+
+The DAGs bucket (`{project}-{course_name}-dags`) holds analyst *scripts*, not DAG definitions. Each analyst gets a generated `run_script_<user>` DAG that downloads `dags/<user>/<script_name>` from the bucket and runs it. That template is embedded in `master-init.sh` (`DAG_TEMPLATE`); `dags/analityk_gcs_runner.py` is the separate admin version (`admin_run_script`) with near-identical logic. Both read the bucket name from the Airflow Variable `dag_bucket`, which nothing in the repo sets.
+
+**Per-analyst isolation** in Airflow comes from a role named after the user plus `access_control` on their DAG. The user list is `var.analitycy` in Terraform, but the JupyterHub allowlist is hardcoded in `master-init.sh` (and `helm/jupyterhub/values.yaml`), so change both.
+
+**Green-blue.** Two Helm releases, `airflow-green` and `airflow-blue`, share one Postgres metadata DB. The `airflow-active` NodePort Service (30080) selects pods by the `slot` label. Only the active slot should run a scheduler: blue is deployed with `scheduler.replicas: 0`, and `switch` scales the target scheduler up, patches the Service selector, then scales the old one down. JupyterHub's `AIRFLOW_HOST` and the OTel Airflow scrape target point at `airflow-green-webserver` directly, so they do not follow a switch.
+
+**NodePorts:** Airflow 30080, JupyterHub 30088, Prometheus 30090, Grafana 30300. New ones must also be opened in `terraform/network.tf` (`allow_ui`).
+
+## Known inconsistencies
+
+Found by reading the code, not by running a deploy:
+
+- `terraform fmt -check` currently fails on `terraform/vms.tf` (alignment only).
+- `master-init.sh` runs with `set -u` and logs a double-quoted literal containing `$2024`, which Bash expands as the unset `$2`. The script aborts at the "Monitoring gotowy" Grafana line, before logging `SETUP ZAKOŃCZONY`, so `deploy.sh` polls until it runs out of attempts and then reports success anyway.
+- `master-init.sh` never removes the control-plane taint kubeadm puts on the master, and sets no tolerations, although it pins the Airflow and Jupyter pods there.
+- `values-green.yaml` / `values-blue.yaml` lack the master `nodeSelector` and set the admin password to `admin`, unlike the initial install. `green-blue-switch.sh deploy green` on a live cluster would apply both differences.
+- `notebooks/airflow_helper.py` does not match the deployed setup: it triggers a DAG named `analityk_run_script`, derives passwords as `<user>Pass123!`, and needs `DAG_BUCKET`, which JupyterHub does not set.
+- Passwords are hardcoded in `master-init.sh` log lines, `helm/monitoring/kube-prometheus-values.yaml` and `stress_test.py`.
+- The README gives the bucket names as `{project}-airflow-spark-*`, omitting the `-course` part of the default `course_name`, and links several `.md` files that do not exist.
