@@ -49,6 +49,11 @@ singleuser:
       - name: airflow-dags
         mountPath: /home/jovyan/airflow-dags
 
+  extraTolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+
   lifecycleHooks:
     postStart:
       exec:

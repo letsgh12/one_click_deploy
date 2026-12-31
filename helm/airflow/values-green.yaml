@@ -15,6 +15,18 @@ labels:
 
 executor: KubernetesExecutor
 
+# DAG-i leżą na masterze, który ma taint control-plane
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+
+# Bez tego "helm --wait" czeka na pody, a pody na migracje, które ruszają dopiero po nich
+migrateDatabaseJob:
+  useHelmHooks: false
+createUserJob:
+  useHelmHooks: false
+
 # Postgres zewnętrzny (StatefulSet postgres w tym samym namespace)
 postgresql:
   enabled: false
