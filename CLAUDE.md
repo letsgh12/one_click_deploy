@@ -21,7 +21,7 @@ Never change infrastructure or the cluster from a local machine or over SSH, eve
 
 Local work is limited to editing, linting and the read-only commands below.
 
-**How to apply:** the user runs the `Deploy` workflow (`.github/workflows/deploy.yml`, `workflow_dispatch`). `run_apply` and `run_smoke_test` are both off by default, so a plain run only plans; apply is refused outside `main`. Do not trigger it with `run_apply` unless the user asks for that run. Required variables and secrets are listed in the README.
+**How to apply:** the user runs the `Deploy` workflow (`.github/workflows/deploy.yml`, `workflow_dispatch`). `run_apply` and `run_smoke_test` are both off by default, so a plain run only plans. Jobs: `lint` → `plan` → `apply` (waits for approval in the `production` environment) → `smoke-test`; the last two are skipped outside `main`. The plan passes between jobs as an artifact encrypted with `TF_PLAN_PASSPHRASE`, because plan files contain the passwords and the repo is public; never upload it unencrypted. Do not trigger it with `run_apply` unless the user asks for that run. Required variables and secrets are listed in the README.
 
 **State** is in GCS: `backend "gcs" {}` is empty, and bucket and prefix are passed with `-backend-config` at init. If a local state from earlier deploys exists, an administrator migrates it by hand before the first CI run (steps in the README); this is the one exception to the rule above. An empty state makes the plan recreate everything.
 

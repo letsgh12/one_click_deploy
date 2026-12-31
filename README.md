@@ -245,10 +245,12 @@ Zmiany infrastruktury przechodzą wyłącznie przez workflow **Deploy** (`.githu
 
 | Pole | Domyślnie | Działanie |
 |------|-----------|-----------|
-| `run_apply` | wyłączone | Wyłączone = sam `terraform plan`. Włączone = plan i od razu `apply` (tylko z `main`). |
-| `run_smoke_test` | wyłączone | Sprawdza, czy Airflow, JupyterHub, Grafana i Prometheus odpowiadają na NodePortach. |
+| `run_apply` | wyłączone | Wyłączone = sam `terraform plan`. Włączone = `apply` tego samego planu po zatwierdzeniu w środowisku `production` (tylko z `main`). |
+| `run_smoke_test` | wyłączone | Sprawdza bucket DAG-ów oraz czy Airflow, JupyterHub, Grafana i Prometheus odpowiadają na NodePortach (tylko z `main`). |
 
-Najpierw uruchom sam plan, przejrzyj go w logach, a potem uruchom ponownie z `run_apply`. Drugie uruchomienie liczy plan od nowa.
+Przed zatwierdzeniem przejrzyj plan w logach joba **Plan**. Artefakt z planem wygasa po 1 dniu; później uruchom workflow od nowa. Kolejne wdrożenia czekają, dopóki to nie zostanie zatwierdzone lub odrzucone.
+
+**Środowisko `production`** (*Settings → Environments*) utwórz przed pierwszym `run_apply`: dodaj *Required reviewers* i ogranicz *Deployment branches* do `main`. Bez tego GitHub utworzy je sam, bez zatwierdzania.
 
 **Konfiguracja** (*Settings → Secrets and variables → Actions*):
 
@@ -261,10 +263,11 @@ Najpierw uruchom sam plan, przejrzyj go w logach, a potem uruchom ponownie z `ru
 | Variable | `TF_STATE_BUCKET`, `TF_STATE_PREFIX` | Bucket i prefix state Terraform |
 | Variable | `SSH_PUBLIC_KEY` | Treść **publicznego** klucza SSH |
 | Secret | `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_ANALYST_PASSWORD`, `JUPYTERHUB_ADMIN_PASSWORD`, `JUPYTERHUB_ANALYST_PASSWORD`, `GRAFANA_ADMIN_PASSWORD` | Hasła |
+| Secret | `TF_PLAN_PASSPHRASE` | Losowe hasło szyfrujące artefakt z planem (plan zawiera hasła, a artefakty publicznego repo są dostępne dla innych) |
 
 Po stronie GCP administrator jednorazowo przygotowuje:
 
-- **Workload Identity Federation** dla GitHuba, z warunkiem ograniczającym dostęp do tego repozytorium, i prawo `roles/iam.workloadIdentityUser` do konta wdrożeniowego.
+- **Workload Identity Federation** dla GitHuba, z warunkiem na `assertion.repository` ograniczającym dostęp do tego repozytorium (nie na `sub`, bo job `apply` ma inny `sub` przez środowisko `production`), i prawo `roles/iam.workloadIdentityUser` do konta wdrożeniowego.
 - **Konto wdrożeniowe** z rolami `compute.admin`, `storage.admin`, `iam.serviceAccountAdmin`, `iam.serviceAccountUser` i `serviceusage.serviceUsageAdmin`.
 - **Bucket na state**: prywatny (state zawiera hasła), z włączonym wersjonowaniem, utworzony poza tą konfiguracją Terraform.
 
