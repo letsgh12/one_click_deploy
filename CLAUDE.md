@@ -23,6 +23,14 @@ Local work is limited to editing, linting and the read-only commands below.
 
 **Current state:** the repo has no `.github/workflows/` yet, so there is no permitted way to apply changes until one is added. If asked to deploy, say so rather than falling back to the scripts. Terraform also has no remote backend; CI needs one (e.g. GCS) before it can apply, otherwise each run starts from empty state.
 
+**Enforcement:** `permissions.deny` in `.claude/settings.json` blocks these commands for Claude Code, plus reading `.env`. If a command is denied, do not look for another way to run it; tell the user.
+
+- Deny beats allow, so `settings.local.json` cannot add exceptions. Change the rule in a pull request instead.
+- It also blocks `kubectl exec`, `gcloud compute ssh` and `gsutil cp` / `gcloud storage cp` in both directions, because patterns cannot tell reads from writes there. Use `kubectl logs` and `gsutil cat`.
+- It is a guardrail, not a security boundary. Patterns match command text, so these are not caught: `sudo` / `env` prefixes, `/usr/bin/terraform`, most `bash -c '...'` strings, commands passed to `ssh`, and scripts that call these tools. The rule above still applies to all of them. Real enforcement needs restricted GCP IAM.
+- A trailing ` *` also matches the bare command only when it is the pattern's sole wildcard. Rules with an earlier `*` (such as `terraform -chdir=* apply`) therefore need a second entry without the trailing ` *`.
+- `*.json` is gitignored; `.claude/settings.json` is an explicit exception.
+
 ### Conventional Commits
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<optional scope>): <description>`.
