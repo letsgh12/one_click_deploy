@@ -98,6 +98,22 @@ JOIN_CMD=$(kubeadm token create --print-join-command)
 echo "$JOIN_CMD" | gsutil cp - "gs://$JOIN_BUCKET/join-command.sh"
 gsutil cp /etc/kubernetes/admin.conf "gs://$JOIN_BUCKET/admin.conf"
 
+# Master ma taint control-plane, więc Postgres, monitoring i provisioner potrzebują workera.
+log "Czekam na gotowość workera (max ~15 min)..."
+WORKER_READY=false
+for _ in $(seq 1 90); do
+  if kubectl get nodes -l '!node-role.kubernetes.io/control-plane' --no-headers 2>/dev/null \
+    | awk '$2 == "Ready" { ok = 1 } END { exit !ok }'; then
+    WORKER_READY=true
+    break
+  fi
+  sleep 10
+done
+if [[ "$WORKER_READY" != "true" ]]; then
+  log "BŁĄD: żaden worker nie dołączył do klastra — sprawdź /var/log/worker-init.log na workerach"
+  exit 1
+fi
+
 # ── 7. Helm ────────────────────────────────────────────────────────────────────
 log "Instalacja Helm..."
 curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
@@ -106,7 +122,7 @@ curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 |
 log "Instalacja local-path-provisioner (StorageClass)..."
 kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.28/deploy/local-path-storage.yaml
 kubectl patch storageclass local-path -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
-kubectl rollout status deployment/local-path-provisioner -n local-path-storage --timeout=60s
+kubectl rollout status deployment/local-path-provisioner -n local-path-storage --timeout=180s
 
 # ── 10. Postgres (oficjalny obraz, bundled bitnami ma broken tagi) ─────────────
 log "Stawianie Postgres..."
@@ -189,12 +205,24 @@ log "Instalacja Apache Airflow via Helm..."
 helm repo add apache-airflow https://airflow.apache.org
 helm repo update
 
-ADMIN_PASSWORD="Spark@Adm1n2024!"
-
 # hostPath — katalog DAGów z mastera montowany bezpośrednio do podów.
 # Wszystkie komponenty Airflow (w tym KubernetesExecutor worker pods) pinowane
 # do mastera przez nodeSelector, bo katalog /opt/airflow/dags istnieje tylko tam.
+# Dlatego muszą też tolerować taint control-plane, który kubeadm nakłada na mastera.
+#
+# useHelmHooks=false: przy "helm install --wait" migracje jako hook post-install nigdy
+# by nie ruszyły, bo Helm czeka na pody, a pody czekają na migracje.
 cat <<EOF > /tmp/airflow-values.yaml
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+
+migrateDatabaseJob:
+  useHelmHooks: false
+createUserJob:
+  useHelmHooks: false
+
 dags:
   persistence:
     enabled: false
@@ -464,6 +492,10 @@ singleuser:
         mountPath: /home/jovyan/airflow-dags
   nodeSelector:
     kubernetes.io/hostname: "$MASTER_HOSTNAME"
+  extraTolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   lifecycleHooks:
     postStart:
       exec:
@@ -707,7 +739,7 @@ clusterRole:
       verbs: [get, list, watch]
     - nonResourceURLs: [/metrics, /metrics/cadvisor]
       verbs: [get]
-env:
+extraEnvs:
   - name: K8S_NODE_IP
     valueFrom:
       fieldRef:
@@ -800,8 +832,9 @@ helm install otel-collector open-telemetry/opentelemetry-collector \
 log "Wgrywanie reguł alertów Airflow..."
 kubectl apply -f /tmp/airflow-alerts.yaml
 
+# Haseł nie logujemy — są w sekretach GitHuba (lub w .env).
 log "Monitoring gotowy:"
-log "  Grafana:    http://$EXTERNAL_IP:30300  (admin / Gr@fana#K8s$2024!xQ)"
+log "  Grafana:    http://$EXTERNAL_IP:30300  (admin)"
 log "  Prometheus: http://$EXTERNAL_IP:30090"
 
 # ── Gotowe ─────────────────────────────────────────────────────────────────────
@@ -810,8 +843,8 @@ EXTERNAL_IP=$(curl -sf "http://metadata.google.internal/computeMetadata/v1/insta
 
 log "========================================"
 log "SETUP ZAKOŃCZONY"
-log "Airflow UI:    http://$EXTERNAL_IP:30080  (admin / $ADMIN_PASSWORD)"
-log "JupyterHub:    http://$EXTERNAL_IP:30088  (analityk01..16 / JupyterCourse2024!)"
-log "Grafana:       http://$EXTERNAL_IP:30300  (admin / Gr@fana#K8s$2024!xQ)"
+log "Airflow UI:    http://$EXTERNAL_IP:30080  (admin)"
+log "JupyterHub:    http://$EXTERNAL_IP:30088  (analityk01..16)"
+log "Grafana:       http://$EXTERNAL_IP:30300  (admin)"
 log "Prometheus:    http://$EXTERNAL_IP:30090"
 log "========================================"

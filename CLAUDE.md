@@ -106,6 +106,8 @@ The master writes its kubeadm join command to the bootstrap GCS bucket, and work
 
 The startup script is not idempotent (`kubeadm init`, `kubectl create namespace`, `helm install`), and GCE runs startup scripts on every boot. Editing it and re-applying Terraform does not reconfigure a running cluster.
 
+**Scheduling.** The master keeps its control-plane taint. Only pods that need `/opt/airflow/dags` tolerate it (Airflow and JupyterHub user pods); Postgres, monitoring and the hub run on workers, so `master-init.sh` waits for a worker before installing them. Airflow is installed with `useHelmHooks: false` for the migration and create-user jobs, because `helm install --wait` deadlocks with them as post-install hooks.
+
 **SSH key.** `ssh_public_key` (content, used in CI) wins over `ssh_pub_key_path` (file, local fallback). Both are trimmed so CI and local plans agree.
 
 **DAG storage.** DAGs live in a hostPath, `/opt/airflow/dags`, on the master only. `master-init.sh` pins the Airflow components, KubernetesExecutor workers and JupyterHub user pods to the master with `nodeSelector` so they can mount it. JupyterHub mounts the same directory, with `~/dags` symlinked to the user's subfolder. There is no git-sync or GCS sync: files in the repo's `dags/` are not deployed automatically.
@@ -122,9 +124,10 @@ The DAGs bucket (`{project}-{course_name}-dags`) holds analyst *scripts*, not DA
 
 Found by reading the code, not by running a deploy:
 
-- `master-init.sh` runs with `set -u` and logs a double-quoted literal containing `$2024`, which Bash expands as the unset `$2`. The script aborts at the "Monitoring gotowy" Grafana line, before logging `SETUP ZAKOŃCZONY`, so `deploy.sh` polls until it runs out of attempts and then reports success anyway.
-- `master-init.sh` never removes the control-plane taint kubeadm puts on the master, and sets no tolerations, although it pins the Airflow and Jupyter pods there.
 - `values-green.yaml` / `values-blue.yaml` lack the master `nodeSelector` and set the admin password to `admin`, unlike the initial install. `green-blue-switch.sh deploy green` on a live cluster would apply both differences.
+- JupyterHub user pods are pinned to the master, but the default `e2-standard-2` cannot hold 16 of them: their guarantees alone (0.25 CPU, 512 MB each) add up to 4 vCPU and 8 GB.
+- `JUPYTERHUB_ADMIN_PASSWORD` is never used: DummyAuthenticator has one password, so any analyst can log in as `admin`.
+- OTel metrics do not reach Prometheus: the exporter targets `kube-prom-kube-prometheus-stack-prometheus`, but the chart names the service `kube-prom-kube-prometheus-prometheus`, and the remote-write receiver is not enabled. The Airflow alerts use `absent(...)`, so they fire permanently.
 - `notebooks/airflow_helper.py` does not match the deployed setup: it triggers a DAG named `analityk_run_script`, derives passwords as `<user>Pass123!`, and needs `DAG_BUCKET`, which JupyterHub does not set.
-- Passwords are hardcoded in `master-init.sh` log lines, `helm/monitoring/kube-prometheus-values.yaml` and `stress_test.py`.
+- Passwords are hardcoded in `helm/monitoring/kube-prometheus-values.yaml` and `stress_test.py`.
 - The README gives the bucket names as `{project}-airflow-spark-*`, omitting the `-course` part of the default `course_name`, and links several `.md` files that do not exist.
